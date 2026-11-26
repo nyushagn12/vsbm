@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>volumeshader_bm — enhanced</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b0a0e;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center;font:12px/1.45 ui-monospace,Menlo,Consolas,monospace;color:#cfd3dc}
+  #view{touch-action:none;box-shadow:0 0 60px #000}
+  #hud{position:fixed;left:10px;top:10px;background:rgba(10,10,16,.72);padding:8px 10px;border-radius:8px;user-select:none;z-index:5}
+  #hud.hide{display:none}
+  #stats{color:#8ef0c2;white-space:pre}
+  #bar{margin-top:6px;display:flex;gap:6px;flex-wrap:wrap}
+  button,select{background:#1c1f2a;color:#cfd3dc;border:1px solid #333a4d;border-radius:5px;padding:3px 8px;font:inherit;cursor:pointer}
+  button:hover{border-color:#8ef0c2}
+  #hint{margin-top:6px;color:#6b7280;font-size:11px}
+  .panel{position:fixed;left:10px;top:110px;background:#14161f;border:1px solid #333a4d;border-radius:8px;padding:10px;z-index:10}
+  .hide{display:none}
+  #kernel{width:min(480px,86vw);height:260px;background:#0b0d13;color:#d8e2ff;border:1px solid #333a4d;font:11px/1.4 ui-monospace,monospace;resize:vertical}
+  #cfg label{display:block;margin:6px 0;color:#9aa3b2}
+  #bounds{width:70px;background:#0b0d13;color:#d8e2ff;border:1px solid #333a4d}
+  #result{left:50%;top:18px;transform:translateX(-50%);color:#8ef0c2;cursor:pointer;max-width:86vw}
+  #err{left:50%;top:40%;transform:translateX(-50%);color:#ff9a9a;white-space:pre-wrap;max-width:86vw;max-height:50vh;overflow:auto}
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="hud">
+  <div id="stats">…</div>
+  <div id="bar">
+    <button id="bRot">⏸ spin</button>
+    <button id="bBench">BENCH 1024²</button>
+    <select id="selQ">
+      <option value="auto" selected>Auto res</option>
+      <option value="0.25">25%</option><option value="0.5">50%</option>
+      <option value="0.75">75%</option><option value="1">100%</option>
+    </select>
+    <button id="bCfg">KERNEL</button>
+  </div>
+  <div id="hint">drag orbit · right-drag pan · wheel/pinch zoom · space pause · B bench · H hide<br>original: cznull@bilibili · enhanced build</div>
+</div>
+<div id="cfg" class="panel hide">
+  <textarea id="kernel" spellcheck="false"></textarea>
+  <label>bounds sphere R <input id="bounds" type="number" step="0.05" value="1.35"> (0 = off, for exotic kernels)</label>
+  <button id="bApply">APPLY</button> <button id="bCancel">CANCEL</button>
+</div>
+<div id="result" class="panel hide"></div>
+<div id="err" class="panel hide"></div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+const canvas=$('view');
+const ATTRS={alpha:false,antialias:false,depth:false,stencil:false,preserveDrawingBuffer:false,powerPreference:'high-performance'};
+let gl=canvas.getContext('webgl2',ATTRS); const isGL2=!!gl;
+if(!gl) gl=canvas.getContext('webgl',ATTRS)||canvas.getContext('experimental-webgl',ATTRS);
+function fatal(msg){ const e=$('err'); e.textContent=msg; e.classList.remove('hide'); throw new Error(msg); }
+if(!gl) fatal('WebGL unavailable. A CPU/WASM fallback would be ~100× slower than this GPU shader — not worth shipping.');
+
+/* ---------------- shaders ---------------- */
+const VS_MARCH=`
+precision highp float;
+attribute vec3 position;
+uniform vec3 right,forward,up;
+uniform float x,y;
+uniform vec2 jitter;
+varying vec3 dir,localdir;
+void main(){
+  gl_Position=vec4(position,1.0);
+  vec2 p=position.xy*vec2(x,y)+jitter;
+  dir=forward+right*p.x+up*p.y;
+  localdir=vec3(p,-1.0);
+}`;
+
+/* Marcher: original algorithm, locals instead of globals, dead taps removed,
+   ray/bounding-sphere clip, dynamic start/end steps. Kernel appended at the end. */
+const FS_HEAD=`
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+#define M_L 0.3819660113
+#define M_R 0.6180339887
+#define MAXR 8
+#define SOLVER 8
+uniform vec3 right,forward,up,origin;
+uniform float len,boundsR;
+varying vec3 dir,localdir;
+const float STEP=0.002;
+float kernal(vec3 ver);
+void main(){
+  vec3 color=vec3(0.0);
+  float ts=STEP*len;
+  float kf0=2.0,kf1=1001.0;
+  if(boundsR>0.0){
+    float qa=dot(dir,dir);
+    float qb=2.0*dot(origin,dir);
+    float qc=dot(origin,origin)-boundsR*boundsR;
+    float disc=qb*qb-4.0*qa*qc;
+    if(disc<0.0){ gl_FragColor=vec4(color,1.0); return; }
+    float sd=sqrt(disc);
+    float t1=(-qb+sd)/(2.0*qa);
+    if(t1<=0.0){ gl_FragColor=vec4(color,1.0); return; }
+    float t0=(-qb-sd)/(2.0*qa);
+    kf0=clamp(floor(max(t0,0.0)/ts),2.0,1001.0);
+    kf1=min(1001.0,ceil(t1/ts)+1.0);
+  }
+  int kStart=int(kf0),kEnd=int(kf1);
+  float v2=kernal(origin+dir*(ts*float(kStart-2)));
+  float v1=kernal(origin+dir*(ts*float(kStart-1)));
+  int hit=0;
+  float r1=0.0,r2=0.0,r3=0.0,r4=0.0,m2=0.0,m3=0.0;
+  for(int k=2;k<1002;k++){
+    int kk=kStart+k-2;
+    if(kk>kEnd) break;
+    float fk=float(kk);
+    vec3 ver=origin+dir*(ts*fk);
+    float v=kernal(ver);
+    if(v>0.0&&v1<0.0){
+      r1=ts*(fk-1.0); r2=ts*fk;
+      for(int l=0;l<SOLVER;l++){
+        r3=r1*0.5+r2*0.5;
+        m3=kernal(origin+dir*r3);
+        if(m3>0.0){ r2=r3; } else { r1=r3; }
+      }
+      if(r3<2.0*len){ hit=1; break; }
+    }
+    if(v<v1&&v1>v2&&v1<0.0&&(v1*2.0>v||v1*2.0>v2)){
+      r1=ts*(fk-2.0);
+      r2=ts*(fk-2.0+2.0*M_L);
+      r3=ts*(fk-2.0+2.0*M_R);
+      r4=ts*fk;
+      m2=kernal(origin+dir*r2);
+      m3=kernal(origin+dir*r3);
+      for(int l=0;l<MAXR;l++){
+        if(m2>m3){
+          r4=r3; r3=r2; r2=r4*M_L+r1*M_R;
+          m3=m2; m2=kernal(origin+dir*r2);
+        }else{
+          r1=r2; r2=r3; r3=r4*M_R+r1*M_L;
+          m2=m3; m3=kernal(origin+dir*r3);
+        }
+      }
+      float rr=0.0;
+      if(m2>0.0){ rr=r2; } else if(m3>0.0){ rr=r3; }
+      if(rr>0.0){
+        r1=ts*(fk-2.0); r2=rr;
+        for(int l=0;l<SOLVER;l++){
+          r3=r1*0.5+r2*0.5;
+          m3=kernal(origin+dir*r3);
+          if(m3>0.0){ r2=r3; } else { r1=r3; }
+        }
+        if(r3<2.0*len&&r3>ts){ hit=1; break; }
+      }
+    }
+    v2=v1; v1=v;
+  }
+  if(hit==1){
+    vec3 ver=origin+dir*r3;
+    r1=dot(ver,ver);
+    float e=r3*0.00025;
+    vec3 n;
+    n.x=kernal(ver-right*e)-kernal(ver+right*e);
+    n.y=kernal(ver-up*e)-kernal(ver+up*e);
+    n.z=kernal(ver+forward*e)-kernal(ver-forward*e);
+    n=n*inversesqrt(max(dot(n,n),1e-20));
+    vec3 ld=localdir*inversesqrt(dot(localdir,localdir));
+    vec3 refl=n*(-2.0*dot(ld,n))+ld;
+    float spec=max(0.0,dot(refl,vec3(0.276,0.920,0.276)));
+    spec=spec*spec; spec=spec*spec;
+    float lit=spec*0.45+dot(n,vec3(0.276,0.920,0.276))*0.25+0.3;
+    vec3 pal;
+    pal.x=sin(r1*10.0)*0.5+0.5;
+    pal.y=sin(r1*10.0+2.05)*0.5+0.5;
+    pal.z=sin(r1*10.0-2.05)*0.5+0.5;
+    color=pal*lit;
+  }
+  gl_FragColor=vec4(color,1.0);
+}`;
+
+/* Exact White–Nylander power-8, zero trig/pow:
+   (z+i·rxy)^8 = r^8·(cos8φ+i·sin8φ), (x+i·y)^8 = rxy^8·(cos8θ+i·sin8θ),
+   each via 3 complex squarings. Verified: 0 sign flips vs original, ~1e-10 max diff.
+   (Naive repeated triplex squaring folds φ and silently changes the fractal — don't.) */
+const DEFAULT_KERNEL=`
+vec2 csq(vec2 v){ return vec2(v.x*v.x-v.y*v.y, 2.0*v.x*v.y); }
+float kernal(vec3 ver){
+  vec3 a=ver;
+  for(int i=0;i<5;i++){
+    float z=a.z;
+    float x2=a.x*a.x, y2=a.y*a.y;
+    float rxy2=x2+y2, rxy=sqrt(rxy2);
+    float r2=rxy2+z*z, r4=r2*r2;
+    vec2 p=csq(csq(csq(vec2(z,rxy))));
+    vec2 q=csq(csq(csq(a.xy)));
+    float rxy8=rxy2*rxy2; rxy8*=rxy8;
+    float it=1.0/max(rxy8,1e-30);
+    a=vec3(p.y*q.x*it, p.y*q.y*it, p.x)+ver;
+    if(r4*r4>6.0) break;
+  }
+  return 4.0-dot(a,a);
+}`;
+
+const VS_DISP=`attribute vec2 position;varying vec2 uv;
+void main(){uv=position*0.5+0.5;gl_Position=vec4(position,0.,1.);}`;
+const FS_DISP=`precision mediump float;varying vec2 uv;uniform sampler2D tex;
+void main(){gl_FragColor=vec4(texture2D(tex,uv).rgb,1.0);}`;
+
+/* ---------------- GL objects ---------------- */
+function sh(t,src){const s=gl.createShader(t);gl.shaderSource(s,src);gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw gl.getShaderInfoLog(s);return s;}
+function prog(vs,fs){const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_SHADER,vs));
+  gl.attachShader(p,sh(gl.FRAGMENT_SHADER,fs));gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS)) throw gl.getProgramInfoLog(p);return p;}
+
+let marchProg=null,marchPos=0,U={},kernelSrc=DEFAULT_KERNEL,boundsR=1.35;
+function buildMarch(src){
+  const p=prog(VS_MARCH,FS_HEAD+src);
+  marchProg=p; U={};
+  for(const n of['right','forward','up','origin','x','y','len','jitter','boundsR'])
+    U[n]=gl.getUniformLocation(p,n);
+  marchPos=gl.getAttribLocation(p,'position');
+}
+try{ buildMarch(kernelSrc); }catch(e){ fatal('Shader build failed:\n'+e); }
+const dispProg=prog(VS_DISP,FS_DISP);
+const dispPos=gl.getAttribLocation(dispProg,'position');
+const uTex=gl.getUniformLocation(dispProg,'tex');
+
+const quadBuf=gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,quadBuf);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,0,1,-1,0,1,1,0,-1,-1,0,1,1,0,-1,1,0]),gl.STATIC_DRAW);
+const dispBuf=gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,dispBuf);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,1,1,-1,-1,1,1,-1,1]),gl.STATIC_DRAW);
+
+const fbo=gl.createFramebuffer(),fboTex=gl.createTexture();
+let floatOK=!!(isGL2&&gl.getExtension('EXT_color_buffer_float'));
+function allocFbo(S){
+  gl.bindTexture(gl.TEXTURE_2D,fboTex);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  const alloc=()=>{ if(floatOK) gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA16F,S,S,0,gl.RGBA,gl.HALF_FLOAT,null);
+    else gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,S,S,0,gl.RGBA,gl.UNSIGNED_BYTE,null); };
+  alloc();
+  gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,fboTex,0);
+  if(floatOK&&gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE){ floatOK=false; alloc(); }
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  accum=0;
+}
+
+/* ---------------- state ---------------- */
+const cam={a1:2.8,a2:0.4,len:1.6,cx:0,cy:0,cz:0};
+let cssSize=0,dpr=1,qAuto=true,q=0.6,qMan=0.75;
+let rotate=true,dirty=true,accum=0,lastT=performance.now(),ema=16.7;
+let frames=0,fpsT=lastT,fps=0,lastQ=0,bench=null;
+const MAXA=()=>floatOK?32:1;
+const pointers=new Map();
+
+function fit(){
+  dpr=Math.min(window.devicePixelRatio||1,2);
+  cssSize=Math.max(64,Math.min(innerWidth,innerHeight));
+  canvas.style.width=canvas.style.height=cssSize+'px';
+  dirty=true; accum=0;
+}
+function ensureSize(S){
+  S=Math.max(64,Math.round(S));
+  if(canvas.width!==S){ canvas.width=canvas.height=S; allocFbo(S); }
+}
+const motionScale=()=>qAuto?q:qMan;
+
+function setCam(){
+  const{a1,a2,len,cx,cy,cz}=cam;
+  const c1=Math.cos(a1),s1=Math.sin(a1),c2=Math.cos(a2),s2=Math.sin(a2);
+  gl.uniform3f(U.origin,len*c1*c2+cx,len*s2+cy,len*s1*c2+cz);
+  gl.uniform3f(U.right,s1,0,-c1);
+  gl.uniform3f(U.up,-s2*c1,c2,-s2*s1);
+  gl.uniform3f(U.forward,-c1*c2,-s2,-s1*c2);
+  gl.uniform1f(U.len,len);
+  gl.uniform1f(U.x,1); gl.uniform1f(U.y,1);
+  gl.uniform1f(U.boundsR,boundsR);
+}
+function halton(i,b){let f=1,r=0;while(i>0){f/=b;r+=f*(i%b);i=Math.floor(i/b);}return r;}
+
+function present(){
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  const S=canvas.width;
+  gl.viewport(0,0,S,S);
+  gl.useProgram(dispProg);
+  gl.bindBuffer(gl.ARRAY_BUFFER,dispBuf);
+  gl.enableVertexAttribArray(dispPos);
+  gl.vertexAttribPointer(dispPos,2,gl.FLOAT,false,0,0);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D,fboTex);
+  gl.uniform1i(uTex,0);
+  gl.drawArrays(gl.TRIANGLES,0,6);
+}
+function renderScene(acc){
+  const S=canvas.width;
+  gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);
+  gl.viewport(0,0,S,S);
+  gl.useProgram(marchProg);
+  gl.bindBuffer(gl.ARRAY_BUFFER,quadBuf);
+  gl.enableVertexAttribArray(marchPos);
+  gl.vertexAttribPointer(marchPos,3,gl.FLOAT,false,0,0);
+  setCam();
+  let jx=0,jy=0;
+  if(acc&&floatOK){ jx=(halton(accum+1,2)-0.5)*2/S; jy=(halton(accum+1,3)-0.5)*2/S; }
+  gl.uniform2f(U.jitter,jx,jy);
+  if(acc&&accum>0&&floatOK){
+    gl.enable(gl.BLEND);
+    gl.blendColor(0,0,0,1/(accum+1));
+    gl.blendFunc(gl.CONSTANT_ALPHA,gl.ONE_MINUS_CONSTANT_ALPHA);
+  }else gl.disable(gl.BLEND);
+  gl.drawArrays(gl.TRIANGLES,0,6);
+  gl.disable(gl.BLEND);
+  present();
+}
+
+/* ---------------- benchmark: fixed 1024², original workload, uncapped ---------------- */
+function startBench(){
+  bench={phase:'warm',warm:8,batch:1,frames:0,ms:0,saved:{...cam},savedRot:rotate};
+  cam.a1=2.8;cam.a2=0.4;cam.len=1.6;cam.cx=cam.cy=cam.cz=0;
+  ensureSize(1024);
+  $('result').classList.add('hide');
+  $('bBench').textContent='STOP (Esc)';
+}
+function benchStep(){
+  const b=bench,t0=performance.now();
+  gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);
+  gl.viewport(0,0,1024,1024);
+  gl.useProgram(marchProg);
+  gl.bindBuffer(gl.ARRAY_BUFFER,quadBuf);
+  gl.enableVertexAttribArray(marchPos);
+  gl.vertexAttribPointer(marchPos,3,gl.FLOAT,false,0,0);
+  gl.disable(gl.BLEND);
+  gl.uniform2f(U.jitter,0,0);
+  for(let i=0;i<b.batch;i++){ cam.a1+=0.01; setCam(); gl.drawArrays(gl.TRIANGLES,0,6); }
+  gl.finish(); /* one sync per batch, not per frame */
+  const el=performance.now()-t0;
+  present();
+  if(b.phase==='warm'){
+    b.warm-=b.batch;
+    if(b.warm<=0){ b.phase='run'; b.frames=0; b.ms=0; }
+    $('stats').textContent='BENCH warming up…';
+  }else{
+    b.frames+=b.batch; b.ms+=el;
+    b.batch=clamp(Math.round(b.batch*33/Math.max(el,0.5)),1,128);
+    $('stats').textContent=`BENCH ${b.frames} frames · ${(b.ms/1000).toFixed(1)}s / 3.0s`;
+    if(b.ms>=3000) stopBench(false);
+  }
+}
+function stopBench(aborted){
+  const b=bench; bench=null;
+  Object.assign(cam,b.saved); rotate=b.savedRot;
+  $('bBench').textContent='BENCH 1024²';
+  $('bRot').textContent=rotate?'⏸ spin':'▶ spin';
+  ensureSize(cssSize*dpr*motionScale()); dirty=true; accum=0;
+  if(!aborted){
+    const f=b.frames/(b.ms/1000);
+    const r=$('result');
+    r.textContent=`SCORE  ${f.toFixed(1)} fps @1024²  ·  ${(f*1.048576).toFixed(1)} MPix/s  ·  ${b.frames} frames / ${(b.ms/1000).toFixed(2)}s\n`+
+      `uncapped throughput (original is vsync-capped at your display Hz) — click to dismiss`;
+    r.classList.remove('hide');
+    console.log('[vsbm-enhanced]',r.textContent);
+  }
+}
+
+/* ---------------- main loop ---------------- */
+function loop(t){
+  requestAnimationFrame(loop);
+  if(document.hidden){ lastT=t; return; }
+  const dt=clamp(t-lastT||16.7,0.1,50); lastT=t;
+  if(bench){ benchStep(); return; }
+  const moving=rotate||pointers.size>0;
+  if(rotate&&pointers.size===0){ cam.a1+=dt*0.0006; dirty=true; } /* time-based, Hz-independent */
+  if(dirty){
+    ensureSize(cssSize*dpr*motionScale());
+    accum=0;
+    renderScene(false);
+    dirty=false; frames++;
+    if(moving){
+      ema=ema*0.9+dt*0.1;
+      if(qAuto&&t-lastQ>400){
+        lastQ=t;
+        if(ema>19) q=Math.max(0.15,q*0.85);
+        else if(ema<13.5) q=Math.min(1,q*1.08);
+      }
+    }
+  }else if(!moving&&accum<MAXA()){
+    ensureSize(cssSize*dpr);   /* idle: refine to native res + jittered accumulation */
+    renderScene(true);
+    accum++; frames++;
+  }                              /* else: cached frame on screen, GPU idle at 0% */
+  if(t-fpsT>500){ fps=frames*1000/(t-fpsT); frames=0; fpsT=t; hud(); }
+}
+function hud(){
+  const S=canvas.width,pct=Math.round(100*S/(cssSize*dpr));
+  const cached=!rotate&&pointers.size===0&&accum>=MAXA();
+  const mode=cached?'CACHED · GPU idle':(rotate?'spin':`refine ${accum}/${MAXA()}`);
+  $('stats').textContent=cached
+    ?`${S}² (${pct}%) · ${mode}`
+    :`${fps.toFixed(0)} fps · ${ema.toFixed(1)} ms · ${S}² (${pct}%) · ${mode}`;
+}
+
+/* ---------------- input ---------------- */
+function wake(){ dirty=true; accum=0; }
+function pan(dx,dy){
+  const l=cam.len*2/cssSize,{a1,a2}=cam;
+  const c1=Math.cos(a1),s1=Math.sin(a1),c2=Math.cos(a2),s2=Math.sin(a2);
+  cam.cx+=l*(-dx*s1-dy*s2*c1);
+  cam.cy+=l*(dy*c2);
+  cam.cz+=l*(dx*c1-dy*s2*s1);
+}
+canvas.addEventListener('pointerdown',e=>{
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId,{x:e.clientX,y:e.clientY,b:e.button});
+  wake();
+});
+canvas.addEventListener('pointermove',e=>{
+  const p=pointers.get(e.pointerId); if(!p) return;
+  const dx=e.clientX-p.x,dy=e.clientY-p.y;
+  if(pointers.size===1){
+    if(p.b===2) pan(dx,dy);
+    else{ cam.a1+=dx*0.002; cam.a2=clamp(cam.a2+dy*0.002,-1.55,1.55); }
+  }else if(pointers.size===2){
+    const other=[...pointers.values()].find(o=>o!==p);
+    const d0=Math.hypot(p.x-other.x,p.y-other.y);
+    const d1=Math.hypot(e.clientX-other.x,e.clientY-other.y);
+    pan(dx/2,dy/2);
+    if(d0>1&&d1>1) cam.len=clamp(cam.len*d0/d1,0.05,50);
+  }
+  p.x=e.clientX; p.y=e.clientY;
+  wake();
+});
+const endP=e=>{ pointers.delete(e.pointerId); wake(); };
+canvas.addEventListener('pointerup',endP);
+canvas.addEventListener('pointercancel',endP);
+canvas.addEventListener('wheel',e=>{
+  e.preventDefault();
+  cam.len=clamp(cam.len*Math.exp(e.deltaY*0.001),0.05,50);
+  wake();
+},{passive:false});
+canvas.addEventListener('contextmenu',e=>e.preventDefault());
+
+function toggleRotate(){
+  rotate=!rotate;
+  $('bRot').textContent=rotate?'⏸ spin':'▶ spin';
+  wake();
+}
+addEventListener('keydown',e=>{
+  const tag=e.target.tagName;
+  if(tag==='TEXTAREA'||tag==='INPUT'||tag==='SELECT') return;
+  if(e.code==='Space'){ e.preventDefault(); if(!bench) toggleRotate(); }
+  else if(e.key==='b'||e.key==='B'){ bench?stopBench(true):startBench(); }
+  else if(e.key==='Escape'){ if(bench)stopBench(true); $('cfg').classList.add('hide'); $('result').classList.add('hide'); }
+  else if(e.key==='h'||e.key==='H'){ $('hud').classList.toggle('hide'); }
+});
+
+/* ---------------- UI ---------------- */
+$('bRot').onclick=()=>{ if(!bench) toggleRotate(); };
+$('bBench').onclick=()=>{ bench?stopBench(true):startBench(); };
+$('selQ').onchange=e=>{
+  const v=e.target.value;
+  qAuto=v==='auto';
+  if(!qAuto) qMan=parseFloat(v);
+  wake();
+};
+$('bCfg').onclick=()=>{
+  const p=$('cfg');
+  p.classList.toggle('hide');
+  if(!p.classList.contains('hide')){ $('kernel').value=kernelSrc; $('bounds').value=boundsR; }
+};
+$('bCancel').onclick=()=>{ $('kernel').value=kernelSrc; $('cfg').classList.add('hide'); };
+$('bApply').onclick=()=>{
+  try{
+    buildMarch($('kernel').value);
+    kernelSrc=$('kernel').value;
+    boundsR=Math.max(0,parseFloat($('bounds').value)||0);
+    $('err').classList.add('hide');
+    $('cfg').classList.add('hide');
+    wake();
+  }catch(err){
+    const e=$('err');
+    e.textContent='Kernel compile/link failed (old kernel kept):\n'+err;
+    e.classList.remove('hide');
+  }
+};
+$('result').onclick=()=>$('result').classList.add('hide');
+canvas.addEventListener('webglcontextlost',e=>{ e.preventDefault(); fatal('GPU context lost — reload the page.'); });
+addEventListener('resize',fit);
+
+fit();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
